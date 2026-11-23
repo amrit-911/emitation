@@ -7,6 +7,23 @@ const DEFAULT_MODEL = "gemini-3.5-flash";
 const clean = (v?: string) => v?.trim().replace(/^["'“”]+|["'“”]+$/g, "") || undefined;
 
 /**
+ * Rebuilds a private key however it was pasted: in quotes (straight or curly),
+ * on one line with literal "\n", or wrapped by an editor — even with a break
+ * landing inside a "\n". Only the base64 body is kept, re-wrapped at 64.
+ */
+export function normalizePrivateKey(raw?: string): string | undefined {
+  let v = clean(raw);
+  if (!v) return undefined;
+  // Literal "\n" present means it was meant to be one line: real breaks are wrap artefacts.
+  if (v.includes("\\n")) v = v.replace(/[\r\n]+/g, "").replace(/\\n/g, "\n");
+  const m = /-----BEGIN ([A-Z ]+)-----([\s\S]*?)-----END \1-----/.exec(v);
+  if (!m) return v;
+  const body = m[2].replace(/[^A-Za-z0-9+/=]/g, "");
+  const lines = body.match(/.{1,64}/g) ?? [];
+  return `-----BEGIN ${m[1]}-----\n${lines.join("\n")}\n-----END ${m[1]}-----\n`;
+}
+
+/**
  * The Gemini model every AI route uses. Server-only: credentials are read
  * here and never leave the server.
  *
@@ -18,7 +35,7 @@ const clean = (v?: string) => v?.trim().replace(/^["'“”]+|["'“”]+$/g, ""
 export function geminiModel() {
   const modelId = clean(process.env.GEMINI_MODEL) || DEFAULT_MODEL;
   const clientEmail = clean(process.env.GCP_CLIENT_EMAIL);
-  const privateKey = clean(process.env.GCP_PRIVATE_KEY)?.replace(/\\n/g, "\n");
+  const privateKey = normalizePrivateKey(process.env.GCP_PRIVATE_KEY);
   const useVertex = clean(process.env.GOOGLE_GENAI_USE_VERTEXAI) === "true" || Boolean(clientEmail && privateKey);
 
   if (useVertex) {
