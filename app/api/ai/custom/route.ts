@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { generateObject } from "ai";
-import { geminiModel } from "@/lib/ai";
+import { withGemini } from "@/lib/ai";
 import { z } from "zod";
 import { parseMentions } from "@/lib/emit";
 
@@ -86,13 +86,6 @@ function snap(value: string | undefined, allowed: string[], fallback: string): s
 }
 
 export async function POST(req: Request) {
-  let model: ReturnType<typeof geminiModel>;
-  try {
-    model = geminiModel();
-  } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
-  }
-
   const body = (await req.json()) as Body;
   const days = body.days ?? [];
   if (!body.prompt?.trim()) {
@@ -184,7 +177,7 @@ export async function POST(req: Request) {
     .join("\n");
 
   try {
-    const { object } = await generateObject({ model, schema, system, prompt, temperature: 0.6 });
+    const { object } = await withGemini((model) => generateObject({ model, schema, system, prompt, temperature: 0.6 }));
 
     const allowedDates = new Set(days.map((d) => d.date));
     const seen = new Set<string>();

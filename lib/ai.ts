@@ -1,5 +1,6 @@
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createVertex } from "@ai-sdk/google-vertex";
+import type { LanguageModel } from "ai";
 
 const DEFAULT_MODEL = "gemini-3.5-flash";
 
@@ -23,44 +24,70 @@ export function normalizePrivateKey(raw?: string): string | undefined {
   return `-----BEGIN ${m[1]}-----\n${lines.join("\n")}\n-----END ${m[1]}-----\n`;
 }
 
+type Candidate = { name: string; make: () => LanguageModel };
+
 /**
- * The Gemini model every AI route uses. Server-only: credentials are read
- * here and never leave the server.
+ * Every configured way to reach Gemini, in the order to try them. Server-only:
+ * credentials are read here and never leave the server.
  *
- * - Vertex AI with a service account when GOOGLE_GENAI_USE_VERTEXAI=true (or the
- *   GCP_* service-account vars are set) — GOOGLE_CLOUD_PROJECT,
- *   GOOGLE_CLOUD_LOCATION, GCP_CLIENT_EMAIL, GCP_PRIVATE_KEY.
- * - Otherwise a Gemini API key (GEMINI_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY).
+ * 1. Vertex AI with a service account, when GOOGLE_GENAI_USE_VERTEXAI=true or the
+ *    GCP_* vars are set — GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION,
+ *    GCP_CLIENT_EMAIL, GCP_PRIVATE_KEY.
+ * 2. A Gemini API key (GEMINI_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY).
  */
-export function geminiModel() {
+function candidates(): Candidate[] {
   const modelId = clean(process.env.GEMINI_MODEL) || DEFAULT_MODEL;
+  const list: Candidate[] = [];
+
   const clientEmail = clean(process.env.GCP_CLIENT_EMAIL);
   const privateKey = normalizePrivateKey(process.env.GCP_PRIVATE_KEY);
-  const useVertex = clean(process.env.GOOGLE_GENAI_USE_VERTEXAI) === "true" || Boolean(clientEmail && privateKey);
-
-  if (useVertex) {
-    const project = clean(process.env.GOOGLE_CLOUD_PROJECT);
-    if (!project || !clientEmail || !privateKey) {
-      throw new Error(
-        "Vertex AI is on but not fully set up — need GOOGLE_CLOUD_PROJECT, GCP_CLIENT_EMAIL and GCP_PRIVATE_KEY.",
-      );
-    }
-    const vertex = createVertex({
-      project,
-      location: clean(process.env.GOOGLE_CLOUD_LOCATION) || "global",
-      googleAuthOptions: { credentials: { client_email: clientEmail, private_key: privateKey } },
+  if (clean(process.env.GOOGLE_GENAI_USE_VERTEXAI) === "true" || (clientEmail && privateKey)) {
+    list.push({
+      name: "Vertex AI",
+      make: () => {
+        const project = clean(process.env.GOOGLE_CLOUD_PROJECT);
+        if (!project || !clientEmail || !privateKey) {
+          throw new Error("not fully set up — need GOOGLE_CLOUD_PROJECT, GCP_CLIENT_EMAIL and GCP_PRIVATE_KEY");
+        }
+        return createVertex({
+          project,
+          location: clean(process.env.GOOGLE_CLOUD_LOCATION) || "global",
+          googleAuthOptions: { credentials: { client_email: clientEmail, private_key: privateKey } },
+        })(modelId);
+      },
     });
-    return vertex(modelId);
   }
 
   const apiKey =
     clean(process.env.GOOGLE_GENERATIVE_AI_API_KEY) ||
     clean(process.env.GEMINI_API_KEY) ||
     clean(process.env.GOOGLE_API_KEY);
-  if (!apiKey) {
-    throw new Error(
-      "No AI credentials found. Set the Vertex service-account vars or GEMINI_API_KEY, then restart the server.",
-    );
+  if (apiKey) list.push({ name: "Gemini API key", make: () => createGoogleGenerativeAI({ apiKey })(modelId) });
+
+  return list;
+}
+
+/**
+ * Runs an AI call on Vertex first and, if that fails, once more with the API
+ * key. A fallback is logged on the server so a broken Vertex setup doesn't go
+ * unnoticed while the API key quietly picks up the bill.
+ */
+export async function withGemini<T>(run: (model: LanguageModel) => Promise<T>): Promise<T> {
+  const list = candidates();
+  if (!list.length) {
+    throw new Error("No AI credentials found. Set the Vertex service-account vars or GEMINI_API_KEY.");
   }
-  return createGoogleGenerativeAI({ apiKey })(modelId);
+  const failures: string[] = [];
+  for (const [i, c] of list.entries()) {
+    try {
+      return await run(c.make());
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError") throw err;
+      const message = (err as Error)?.message || String(err);
+      failures.push(`${c.name}: ${message}`);
+      const next = list[i + 1];
+      if (next) console.warn(`[ai] ${c.name} failed (${message}) — falling back to ${next.name}`);
+    }
+  }
+  throw new Error(failures.join(" · "));
 }

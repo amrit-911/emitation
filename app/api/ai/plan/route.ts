@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { generateObject } from "ai";
-import { geminiModel } from "@/lib/ai";
+import { withGemini } from "@/lib/ai";
 import { z } from "zod";
 
 export const runtime = "nodejs";
@@ -65,13 +65,6 @@ const daysBetween = (a: string, b: string) =>
   Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
 
 export async function POST(req: Request) {
-  let model: ReturnType<typeof geminiModel>;
-  try {
-    model = geminiModel();
-  } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
-  }
-
   const body = (await req.json()) as Body;
   const prompt = body.prompt?.trim();
   const today = body.today && DATE.test(body.today) ? body.today : new Date().toISOString().slice(0, 10);
@@ -145,7 +138,9 @@ export async function POST(req: Request) {
     .join("\n");
 
   try {
-    const { object } = await generateObject({ model, schema, system, prompt: context, temperature: 0 });
+    const { object } = await withGemini((model) =>
+      generateObject({ model, schema, system, prompt: context, temperature: 0 }),
+    );
 
     // Guard everything the model hands back before the client trusts it.
     const locked = body.lockedRange;
